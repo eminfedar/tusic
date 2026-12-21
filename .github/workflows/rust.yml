@@ -5,93 +5,21 @@ on:
     tags:
       - "v*.*.*"
 
+permissions:
+  contents: write
+
 jobs:
-  publish-github:
-    name: Publish for ${{ matrix.build.OS }} (${{ matrix.build.TARGET }})
-    runs-on: ${{ matrix.build.OS }}
-    strategy:
-      fail-fast: false
-      matrix:
-        build:
-          - {
-              OS: ubuntu-latest,
-              TOOLCHAIN: stable,
-              TARGET: x86_64-unknown-linux-gnu,
-              ARGS: "",
-            }
-          - {
-              OS: windows-2022,
-              TOOLCHAIN: stable,
-              TARGET: x86_64-pc-windows-msvc,
-              ARGS: "",
-            }
-          - {
-              OS: macos-14,
-              TOOLCHAIN: stable,
-              TARGET: aarch64-apple-darwin,
-              ARGS: "",
-            }
+  # Runs first so that whichever job creates the release has the notes ready.
+  changelog:
+    name: Generate a changelog
+    runs-on: ubuntu-latest
+    outputs:
+      content: ${{ steps.git-cliff.outputs.content }}
     steps:
       - name: Checkout the repository
         uses: actions/checkout@v4
-
-      - name: Set the release version
-        shell: bash
-        run: echo "RELEASE_VERSION=${GITHUB_REF:11}" >> "$GITHUB_ENV"
-
-      - name: Install system dependencies (Ubuntu)
-        if: matrix.build.OS == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libdbus-1-dev pkg-config
-
-      - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
         with:
-          toolchain: ${{ matrix.build.TOOLCHAIN }}
-          target: ${{ matrix.build.TARGET }}
-          override: true
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build
-        uses: actions-rs/cargo@v1
-        with:
-          command: build
-          args: --release --locked --target ${{ matrix.build.TARGET }} ${{ matrix.build.ARGS }}
-
-      - name: Prepare release assets
-        shell: bash
-        run: |
-          mkdir -p release
-          if [ "${{ matrix.build.OS }}" = "windows-2022" ]; then
-            cp target/${{ matrix.build.TARGET }}/release/tusic.exe release/
-          else
-            cp target/${{ matrix.build.TARGET }}/release/tusic release/
-          fi
-          mv release/ tusic-${{env.RELEASE_VERSION}}/
-
-      - name: Create release artifacts
-        shell: bash
-        run: |
-          if [ "${{ matrix.build.OS }}" = "windows-2022" ]; then
-            7z a -tzip "tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.zip" \
-              tusic-${{ env.RELEASE_VERSION }}/
-          else
-            tar -czvf tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.tar.gz \
-              tusic-${{ env.RELEASE_VERSION }}/
-            shasum -a 512 tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.tar.gz \
-              > tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.tar.gz.sha512
-          fi
-
-      - name: cargo-deb and cargo-generate-rpm
-        if: matrix.build.OS == 'ubuntu-latest'
-        run: |
-          cargo install cargo-deb
-          cargo install cargo-generate-rpm
-          cargo deb --target ${{ matrix.build.TARGET }} --no-build ${{ matrix.build.ARGS }} --output tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.deb
-          cargo generate-rpm --target ${{ matrix.build.TARGET }} ${{ matrix.build.ARGS }} -o tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.rpm
+          fetch-depth: 0 # git-cliff needs the history since the previous tag
 
       - name: Generate a changelog
         uses: orhun/git-cliff-action@v4
@@ -100,14 +28,133 @@ jobs:
           args: --latest --github-repo ${{ github.repository }}
         env:
           OUTPUT: CHANGES.md
+          GITHUB_TOKEN: ${{ github.token }}
 
-      - name: Upload the binary releases
+  # Build .deb / .rpm inside a Debian 12 (bookworm) container so the packages are
+  # linked against a low glibc (2.36) and also run on distros older than
+  # ubuntu-latest.
+  linux-deb-rpm:
+    name: Linux .deb/.rpm (Debian 12 compatible)
+    needs: changelog
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@v4
+
+      - name: Set the release version
+        shell: bash
+        run: echo "RELEASE_VERSION=${GITHUB_REF:11}" >> "$GITHUB_ENV"
+
+      # ALSA and D-Bus are linked by cpal and souvlaki.
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          apt-get install -y build-essential ca-certificates curl jq libasound2-dev libdbus-1-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: |
+          cargo install --locked cargo-deb
+          cargo install --locked cargo-generate-rpm
+
+      - name: Build .deb and .rpm
+        run: |
+          mkdir -p release
+          cargo deb --no-build --output release/tusic-${{ env.RELEASE_VERSION }}-x86_64-unknown-linux-gnu.deb
+          cargo generate-rpm -o release/tusic-${{ env.RELEASE_VERSION }}-x86_64-unknown-linux-gnu.rpm
+
+      - name: Upload the .deb / .rpm releases
         uses: svenstaro/upload-release-action@v2
         with:
-          file: tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}*
+          file: release/tusic-${{ env.RELEASE_VERSION }}-x86_64-unknown-linux-gnu.*
           file_glob: true
           overwrite: true
           tag: ${{ github.ref }}
           release_name: "tusic v${{ env.RELEASE_VERSION }}"
-          body: ${{ steps.git-cliff.outputs.content }}
-          repo_token: ${{ secrets.RELEASE_TOKEN }}
+          body: ${{ needs.changelog.outputs.content }}
+          repo_token: ${{ github.token }}
+
+  # Plain binary tarballs/zips.
+  binaries:
+    name: Publish for ${{ matrix.build.OS }} (${{ matrix.build.TARGET }})
+    needs: changelog
+    runs-on: ${{ matrix.build.OS }}
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+          - OS: ubuntu-latest
+            TARGET: x86_64-unknown-linux-gnu
+          - OS: windows-2022
+            TARGET: x86_64-pc-windows-msvc
+          # Not a pinned version: GitHub retires old macOS images (macos-14).
+          - OS: macos-latest
+            TARGET: aarch64-apple-darwin
+
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@v4
+
+      - name: Set the release version
+        shell: bash
+        run: echo "RELEASE_VERSION=${GITHUB_REF:11}" >> "$GITHUB_ENV"
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libdbus-1-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.build.TARGET }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.build.TARGET }}
+
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          mkdir -p tusic-${{ env.RELEASE_VERSION }}
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/${{ matrix.build.TARGET }}/release/tusic.exe tusic-${{ env.RELEASE_VERSION }}/
+          else
+            cp target/${{ matrix.build.TARGET }}/release/tusic tusic-${{ env.RELEASE_VERSION }}/
+          fi
+
+      - name: Create release artifacts
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.zip tusic-${{ env.RELEASE_VERSION }}/
+          else
+            tar -czvf tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.tar.gz tusic-${{ env.RELEASE_VERSION }}/
+            shasum -a 512 tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.tar.gz \
+              > tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.tar.gz.sha512
+          fi
+
+      - name: Upload the binary releases
+        uses: svenstaro/upload-release-action@v2
+        with:
+          file: tusic-${{ env.RELEASE_VERSION }}-${{ matrix.build.TARGET }}.*
+          file_glob: true
+          overwrite: true
+          tag: ${{ github.ref }}
+          release_name: "tusic v${{ env.RELEASE_VERSION }}"
+          body: ${{ needs.changelog.outputs.content }}
+          repo_token: ${{ github.token }}
