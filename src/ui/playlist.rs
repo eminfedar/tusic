@@ -1,8 +1,9 @@
+use crate::library::{folder_name, Row};
 use crate::model::{ActivePanel, Model};
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Scrollbar, ScrollbarOrientation},
     Frame,
 };
@@ -15,7 +16,9 @@ pub struct PlaylistState {
 
 pub fn render_playlist(f: &mut Frame, area: Rect, model: &Model, state: &mut PlaylistState) {
     let tracks = model.playlist.tracks();
+    let rows = &model.rows;
     let current_index = model.current_index;
+    let current_track = model.current_track();
 
     let is_active = matches!(model.ui.active_panel, ActivePanel::Playlist);
     let border_style = if is_active {
@@ -35,34 +38,71 @@ pub fn render_playlist(f: &mut Frame, area: Rect, model: &Model, state: &mut Pla
 
     let list = ListView::new(
         ListBuilder::new(move |context| {
-            let idx = context.index;
-            let track = &tracks[idx];
-            let is_current = current_index == Some(idx);
-            let has_error = is_current && model.ui.playback_error.is_some();
-
-            let (prefix, mut style) = if has_error {
-                ("⚠️".to_string(), Style::default().fg(Color::Red))
-            } else if is_current {
-                ("▸ ".to_string(), Style::default().fg(Color::Green).bold())
-            } else if context.is_selected {
-                ("  ".to_string(), Style::default().fg(Color::Yellow).bold())
+            let selected = context.is_selected;
+            // Highlight the whole row by swapping the terminal's own text and
+            // background colors, which stays readable on light and dark themes.
+            let row_style = if selected && is_active {
+                Style::default().reversed()
             } else {
-                ("  ".to_string(), Style::default())
+                Style::default()
+            };
+
+            let (prefix, depth, name, mut style) = match &rows[context.index] {
+                Row::Folder {
+                    path,
+                    depth,
+                    expanded,
+                    track_count,
+                } => {
+                    let marker = if *expanded { "▼" } else { "►" };
+                    let name = format!("{marker} {} ({track_count})", folder_name(path));
+                    // A collapsed folder hiding the current track is marked
+                    // like the track itself.
+                    let holds_current =
+                        !expanded && current_track.is_some_and(|t| t.path.starts_with(path));
+                    let (prefix, color) = if holds_current {
+                        ("♪ ", Color::Green)
+                    } else if selected {
+                        ("  ", Color::Yellow)
+                    } else {
+                        ("  ", Color::Blue)
+                    };
+                    (prefix, *depth, name, Style::default().fg(color).bold())
+                }
+                Row::Track(idx) => {
+                    let track = &tracks[*idx];
+                    let is_current = current_index == Some(*idx);
+                    let has_error = is_current && model.ui.playback_error.is_some();
+
+                    let (prefix, style) = if has_error {
+                        ("⚠️", Style::default().fg(Color::Red))
+                    } else if is_current {
+                        ("♪ ", Style::default().fg(Color::Green).bold())
+                    } else if selected {
+                        ("  ", Style::default().fg(Color::Yellow).bold())
+                    } else {
+                        ("  ", Style::default())
+                    };
+                    (prefix, track.depth, track.display_name(), style)
+                }
             };
 
             if !is_active {
                 style = style.dim()
+            } else if selected {
+                // No own color: it could clash with the inverted background.
+                style = Style::default().bold()
             }
 
-            let name = track.display_name();
-
             let line = Line::from(vec![
-                ratatui::text::Span::raw(prefix),
-                ratatui::text::Span::styled(name, style),
-            ]);
+                Span::raw(prefix),
+                Span::raw("  ".repeat(depth)),
+                Span::styled(name, style),
+            ])
+            .style(row_style);
             (line, 1)
         }),
-        tracks.len(),
+        rows.len(),
     )
     .block(block)
     .scrollbar(scrollbar)

@@ -10,6 +10,8 @@ pub enum RepeatMode {
     #[default]
     None,
     All,
+    /// Loop only the songs in the current track's folder.
+    Folder,
     One,
 }
 
@@ -17,7 +19,8 @@ impl RepeatMode {
     pub fn next(&self) -> Self {
         match self {
             RepeatMode::None => RepeatMode::All,
-            RepeatMode::All => RepeatMode::One,
+            RepeatMode::All => RepeatMode::Folder,
+            RepeatMode::Folder => RepeatMode::One,
             RepeatMode::One => RepeatMode::None,
         }
     }
@@ -30,6 +33,8 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub duration_ms: u64,
+    /// How many folders below its scan directory the file is (0 = top level).
+    pub depth: usize,
 }
 
 impl Track {
@@ -46,7 +51,21 @@ impl Track {
             artist: String::new(),
             album: String::new(),
             duration_ms: 0,
+            depth: 0,
         }
+    }
+
+    /// Folders containing this track, outermost first. The scan directory
+    /// itself is not included.
+    pub fn folders(&self) -> Vec<&Path> {
+        let mut dirs: Vec<&Path> = self.path.ancestors().skip(1).take(self.depth).collect();
+        dirs.reverse();
+        dirs
+    }
+
+    /// The folder directly containing this track, or `None` at the top level.
+    pub fn folder(&self) -> Option<&Path> {
+        self.path.parent().filter(|_| self.depth > 0)
     }
 
     pub fn display_name(&self) -> String {
@@ -91,8 +110,12 @@ impl Playlist {
         &self.tracks
     }
 
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.tracks.iter().position(|t| t.path == path)
+    }
+
     pub fn push(&mut self, track: Track) -> usize {
-        if let Some(idx) = self.tracks.iter().position(|t| t.path == track.path) {
+        if let Some(idx) = self.index_of(&track.path) {
             // Already exists, don't add
             return idx;
         }
@@ -102,49 +125,59 @@ impl Playlist {
         self.tracks.len() - 1
     }
 
+    /// Tracks that next/prev/shuffle may pick from: the current track's folder
+    /// with [`RepeatMode::Folder`], otherwise the whole playlist.
+    fn scope(&self, current: Option<usize>, repeat: &RepeatMode) -> Vec<usize> {
+        match current.and_then(|i| self.tracks.get(i)) {
+            Some(track) if *repeat == RepeatMode::Folder => {
+                let folder = track.folder();
+                (0..self.tracks.len())
+                    .filter(|&i| self.tracks[i].folder() == folder)
+                    .collect()
+            }
+            _ => (0..self.tracks.len()).collect(),
+        }
+    }
+
     pub fn next_index(
         &self,
         current: Option<usize>,
         repeat: RepeatMode,
         shuffle: bool,
     ) -> Option<usize> {
-        let len = self.tracks.len();
-        if len == 0 {
-            return None;
+        let scope = self.scope(current, &repeat);
+        let first = *scope.first()?;
+        let Some(pos) = scope.iter().position(|&i| Some(i) == current) else {
+            return Some(first);
+        };
+
+        if repeat == RepeatMode::One {
+            return current;
         }
 
-        match current {
-            None => Some(0),
-            Some(i) if repeat == RepeatMode::One => Some(i),
-            Some(cur) if shuffle => {
-                // Pick uniformly among the *other* tracks so the same song
-                // doesn't repeat back-to-back.
-                if len == 1 {
-                    return Some(0);
-                }
-                let mut r = rand::random_range(0..len - 1);
-                if r >= cur {
-                    r += 1;
-                }
-                Some(r)
+        if shuffle && scope.len() > 1 {
+            // Pick uniformly among the *other* tracks so the same song
+            // doesn't repeat back-to-back.
+            let mut r = rand::random_range(0..scope.len() - 1);
+            if r >= pos {
+                r += 1;
             }
-            Some(i) if i + 1 < len => Some(i + 1),
-            Some(_) if repeat == RepeatMode::All => Some(0),
-            Some(_) => Some(0),
+            return Some(scope[r]);
         }
+
+        Some(scope.get(pos + 1).copied().unwrap_or(first))
     }
 
     pub fn prev_index(&self, current: Option<usize>, repeat: RepeatMode) -> Option<usize> {
-        let len = self.tracks.len();
-        if len == 0 {
-            return None;
-        }
+        let scope = self.scope(current, &repeat);
+        let first = *scope.first()?;
 
-        match current {
-            None => Some(0),
-            Some(i) if i > 0 => Some(i - 1),
-            Some(_) if repeat == RepeatMode::All => Some(len - 1),
-            Some(_) => Some(0),
+        match scope.iter().position(|&i| Some(i) == current) {
+            Some(pos) if pos > 0 => Some(scope[pos - 1]),
+            Some(_) if matches!(repeat, RepeatMode::All | RepeatMode::Folder) => {
+                scope.last().copied()
+            }
+            _ => Some(first),
         }
     }
 }
@@ -171,7 +204,8 @@ mod tests {
     #[test]
     fn repeat_mode_cycles() {
         assert_eq!(RepeatMode::None.next(), RepeatMode::All);
-        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::Folder);
+        assert_eq!(RepeatMode::Folder.next(), RepeatMode::One);
         assert_eq!(RepeatMode::One.next(), RepeatMode::None);
     }
 
@@ -227,6 +261,34 @@ mod tests {
         assert_eq!(pl.prev_index(Some(0), RepeatMode::None), Some(0));
         assert_eq!(pl.prev_index(Some(0), RepeatMode::All), Some(2));
         assert_eq!(playlist_of(0).prev_index(Some(0), RepeatMode::None), None);
+    }
+
+    #[test]
+    fn folder_repeat_stays_in_folder() {
+        let track = |path: &str, depth| Track {
+            depth,
+            ..Track::new(path.into())
+        };
+        let pl = Playlist::from_tracks(vec![
+            track("/m/rock/live/a.mp3", 2),
+            track("/m/rock/b.mp3", 1),
+            track("/m/rock/c.mp3", 1),
+            track("/m/rock/d.mp3", 1),
+            track("/m/e.mp3", 0),
+            // Top level of a second scan directory.
+            track("/other/f.mp3", 0),
+        ]);
+        let next = |i| pl.next_index(Some(i), RepeatMode::Folder, false);
+        assert_eq!(next(0), Some(0));
+        assert_eq!(next(1), Some(2));
+        assert_eq!(next(3), Some(1));
+        assert_eq!(next(4), Some(5));
+        assert_eq!(next(5), Some(4));
+        assert_eq!(pl.prev_index(Some(1), RepeatMode::Folder), Some(3));
+        for _ in 0..200 {
+            let n = pl.next_index(Some(2), RepeatMode::Folder, true);
+            assert!(matches!(n, Some(1 | 3)), "shuffle returned {n:?}");
+        }
     }
 
     #[test]

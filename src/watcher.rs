@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::mpsc::Sender};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::Sender,
+};
 
 use anyhow::Result;
 use notify::{
@@ -15,6 +18,14 @@ use crate::msg::Message;
 pub struct Watcher {
     watcher: RecommendedWatcher,
     watched_paths: Vec<PathBuf>,
+}
+
+/// Watch `path` including its subfolders. If that fails (e.g. an unreadable
+/// subfolder or the inotify watch limit), settle for the directory itself.
+fn watch_tree(watcher: &mut RecommendedWatcher, path: &Path) -> notify::Result<()> {
+    watcher
+        .watch(path, RecursiveMode::Recursive)
+        .or_else(|_| watcher.watch(path, RecursiveMode::NonRecursive))
 }
 
 impl Watcher {
@@ -38,7 +49,7 @@ impl Watcher {
 
         for path in &paths {
             if path.exists() {
-                watcher.watch(path, RecursiveMode::NonRecursive)?;
+                watch_tree(&mut watcher, path)?;
             }
         }
 
@@ -56,7 +67,7 @@ impl Watcher {
         }
         for path in &paths {
             if path.exists() {
-                self.watcher.watch(path, RecursiveMode::NonRecursive)?;
+                watch_tree(&mut self.watcher, path)?;
             }
         }
         self.watched_paths = paths;

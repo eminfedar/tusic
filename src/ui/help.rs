@@ -28,7 +28,7 @@ pub fn render_help(f: &mut Frame, area: Rect) {
 
     let line2 = Line::from(vec![
         Span::styled("[enter] ", Style::default().fg(Color::Yellow).bold()),
-        Span::raw("Select & Play  "),
+        Span::raw("Play/Open folder  "),
         Span::styled("[tab] ", Style::default().fg(Color::Yellow).bold()),
         Span::raw("Switch panel  "),
         Span::styled("[d] ", Style::default().fg(Color::Yellow).bold()),

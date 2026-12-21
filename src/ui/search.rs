@@ -134,7 +134,18 @@ pub fn render_search_results(
 
             if !is_active {
                 style = style.dim()
+            } else if is_selected {
+                // No own color: it could clash with the inverted background.
+                style = Style::default().bold()
             }
+
+            // Highlight the whole row by swapping the terminal's own text and
+            // background colors, which stays readable on light and dark themes.
+            let row_style = if is_selected && is_active {
+                Style::default().reversed()
+            } else {
+                Style::default()
+            };
 
             let prefix = if is_selected { "> " } else { "  " };
 
@@ -165,7 +176,8 @@ pub fn render_search_results(
                 ratatui::text::Span::raw(prefix),
                 ratatui::text::Span::styled(name, style),
                 ratatui::text::Span::styled(duration, style),
-            ]);
+            ])
+            .style(row_style);
             (line, 1)
         }),
         results.len(),

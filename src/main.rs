@@ -1,8 +1,10 @@
 mod app;
 mod audio;
 mod cli;
+mod collate;
 mod config;
 mod download;
+mod library;
 mod model;
 mod msg;
 mod playlist;

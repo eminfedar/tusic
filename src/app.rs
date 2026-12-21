@@ -106,6 +106,7 @@ impl<T: AudioBackend> App<T> {
 
         let playlist = read_tracks(&model.config);
         model.set_tracks(playlist);
+        model.expand_scan_dirs();
 
         while self.running {
             // Keep scroll viewports in sync with the real rendered layout so
@@ -325,7 +326,9 @@ impl<T: AudioBackend> App<T> {
             (KeyCode::Left, _) if active_playlist => Message::SeekBackward,
             (KeyCode::Up, _) if active_playlist || active_search_results => Message::ScrollUp,
             (KeyCode::Down, _) if active_playlist || active_search_results => Message::ScrollDown,
-            (KeyCode::Char('k'), _) if active_playlist || active_search_results => Message::ScrollUp,
+            (KeyCode::Char('k'), _) if active_playlist || active_search_results => {
+                Message::ScrollUp
+            }
             (KeyCode::Char('j'), _) if active_playlist || active_search_results => {
                 Message::ScrollDown
             }
@@ -340,7 +343,9 @@ impl<T: AudioBackend> App<T> {
             }
             (KeyCode::Home, _) if active_playlist || active_search_results => Message::ScrollTop,
             (KeyCode::End, _) if active_playlist || active_search_results => Message::ScrollBottom,
-            (KeyCode::Char('g'), _) if active_playlist || active_search_results => Message::ScrollTop,
+            (KeyCode::Char('g'), _) if active_playlist || active_search_results => {
+                Message::ScrollTop
+            }
             (KeyCode::Char('G'), _) if active_playlist || active_search_results => {
                 Message::ScrollBottom
             }

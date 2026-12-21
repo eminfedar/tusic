@@ -1,7 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 
 use crate::{
     config::Config,
+    library::{build_rows, Row},
     playlist::{Playlist, RepeatMode, Track},
     youtube::SearchState,
 };
@@ -80,6 +82,7 @@ pub struct PlaybackState {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct UiState {
     pub scroll: usize,
+    /// Highlighted playlist row (index into `Model::rows`, not a track index).
     pub selected: usize,
     pub show_help: bool,
     pub show_logs: bool,
@@ -110,6 +113,13 @@ pub struct UiState {
 #[derive(Debug)]
 pub struct Model {
     pub playlist: Playlist,
+    /// Visible playlist lines (folders and tracks), derived from `playlist` and
+    /// `expanded`.
+    pub rows: Vec<Row>,
+    /// Folders currently expanded in the playlist.
+    pub expanded: HashSet<PathBuf>,
+    /// Set when files changed on disk; the next `Tick` re-scans the library.
+    pub library_dirty: bool,
     pub current_index: Option<usize>,
     pub playback: PlaybackState,
     pub volume: u8,
@@ -124,6 +134,9 @@ impl Model {
     pub fn new(config: Config) -> Self {
         Self {
             playlist: Playlist::new(),
+            rows: Vec::new(),
+            expanded: HashSet::new(),
+            library_dirty: false,
             current_index: None,
             playback: PlaybackState::default(),
             volume: 100, // Volume default is 100
@@ -152,7 +165,81 @@ impl Model {
     }
 
     pub fn set_tracks(&mut self, tracks: Vec<Track>) {
+        // Indices change when the library does, so carry them over by path.
+        let path_of =
+            |i: Option<usize>| i.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+        let current = path_of(self.current_index);
+        let confirm = path_of(self.ui.confirm_delete);
+        let selected = match self.rows.get(self.ui.selected) {
+            Some(Row::Track(i)) => path_of(Some(*i)),
+            Some(Row::Folder { path, .. }) => Some(path.clone()),
+            None => None,
+        };
+
         self.playlist = Playlist::from_tracks(tracks);
+        self.rebuild_rows();
+
+        self.current_index = current.and_then(|p| self.playlist.index_of(&p));
+        self.ui.confirm_delete = confirm.and_then(|p| self.playlist.index_of(&p));
+        if let Some(selected) = selected {
+            let row = self.rows.iter().position(|row| match row {
+                Row::Track(i) => self.playlist.get(*i).is_some_and(|t| t.path == selected),
+                Row::Folder { path, .. } => *path == selected,
+            });
+            if let Some(row) = row {
+                self.ui.selected = row;
+            }
+        }
+    }
+
+    /// Recompute the visible rows after `playlist` or `expanded` changed.
+    pub fn rebuild_rows(&mut self) {
+        self.rows = build_rows(self.playlist.tracks(), &self.expanded);
+        self.ui.selected = self.ui.selected.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// Playlist index of the highlighted row, unless it is a folder.
+    pub fn selected_track(&self) -> Option<usize> {
+        match self.rows.get(self.ui.selected) {
+            Some(Row::Track(i)) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// Scan directories nested in another one appear as folders; start with
+    /// them open since the user configured them explicitly.
+    pub fn expand_scan_dirs(&mut self) {
+        self.expanded.extend(self.config.resolved_dirs());
+        self.rebuild_rows();
+    }
+
+    /// Expand all folders containing the given track.
+    pub fn reveal_track(&mut self, idx: usize) {
+        let Some(track) = self.playlist.get(idx) else {
+            return;
+        };
+        let folders: Vec<PathBuf> = track.folders().iter().map(|d| d.to_path_buf()).collect();
+        self.expanded.extend(folders);
+
+        let selected = self.rows.get(self.ui.selected).cloned();
+        self.rebuild_rows();
+        // Rows above may have been inserted; stay on the same entry.
+        let row = selected.and_then(|old| {
+            self.rows.iter().position(|row| match (row, &old) {
+                (Row::Folder { path: a, .. }, Row::Folder { path: b, .. }) => a == b,
+                (a, b) => a == b,
+            })
+        });
+        if let Some(row) = row {
+            self.ui.selected = row;
+        }
+    }
+
+    pub fn select_track(&mut self, idx: usize) {
+        self.reveal_track(idx);
+        if let Some(row) = self.rows.iter().position(|row| *row == Row::Track(idx)) {
+            self.ui.selected = row;
+        }
     }
 
     pub fn add_log(&mut self, msg: &str) {

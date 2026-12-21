@@ -32,6 +32,7 @@ pub fn render_player(f: &mut Frame, area: Rect, model: &Model) {
 
     let loop_text = match model.repeat {
         RepeatMode::All => "Loop:All",
+        RepeatMode::Folder => "Loop:Folder",
         RepeatMode::One => "Loop:One",
         RepeatMode::None => "Loop:Off",
     };

@@ -1,8 +1,8 @@
-use std::fs;
 use std::time::Duration;
 
 use crate::audio::AudioBackend;
 use crate::config::Config;
+use crate::library::{self, Row};
 use crate::model::{ActivePanel, Model, PlaybackStatus, SettingsField, SettingsState};
 use crate::msg::Message;
 use crate::playlist::{RepeatMode, Track};
@@ -209,7 +209,7 @@ pub fn update<T: AudioBackend>(
         Message::ScrollDown => {
             match model.ui.active_panel {
                 ActivePanel::Playlist => {
-                    if model.ui.selected < model.playlist.len().saturating_sub(1) {
+                    if model.ui.selected < model.rows.len().saturating_sub(1) {
                         model.ui.selected += 1;
                         adjust_scroll(model);
                     }
@@ -249,7 +249,7 @@ pub fn update<T: AudioBackend>(
                 ActivePanel::Playlist => {
                     let half = (model.ui.playlist_viewport / 2).max(1);
                     model.ui.selected =
-                        (model.ui.selected + half).min(model.playlist.len().saturating_sub(1));
+                        (model.ui.selected + half).min(model.rows.len().saturating_sub(1));
                     adjust_scroll(model);
                 }
                 ActivePanel::SearchInput => {
@@ -283,7 +283,7 @@ pub fn update<T: AudioBackend>(
         Message::ScrollBottom => {
             match model.ui.active_panel {
                 ActivePanel::Playlist => {
-                    let list_len = model.playlist.len();
+                    let list_len = model.rows.len();
                     model.ui.selected = list_len.saturating_sub(1);
                     model.ui.scroll = model
                         .ui
@@ -310,7 +310,17 @@ pub fn update<T: AudioBackend>(
                     model.search.is_loading = true;
                 }
             } else if matches!(model.ui.active_panel, ActivePanel::Playlist) {
-                play_track(model.ui.selected, model, player, media_controls);
+                match model.rows.get(model.ui.selected).cloned() {
+                    Some(Row::Folder { path, .. }) => {
+                        if !model.expanded.remove(&path) {
+                            model.expanded.insert(path);
+                        }
+                        model.rebuild_rows();
+                        adjust_scroll(model);
+                    }
+                    Some(Row::Track(idx)) => play_track(idx, model, player, media_controls),
+                    None => {}
+                }
             }
         }
 
@@ -321,17 +331,18 @@ pub fn update<T: AudioBackend>(
             ) {
                 model.ui.active_panel = ActivePanel::Playlist;
             } else {
-                model.ui.selected = model.current_index.unwrap_or(0);
+                match model.current_index {
+                    Some(idx) => model.select_track(idx),
+                    None => model.ui.selected = 0,
+                }
             }
         }
 
         Message::RequestDeleteTrack => {
-            // Only the playlist supports deletion, and only when it has a valid
-            // selection. Opens the confirmation popup; nothing is deleted yet.
-            if matches!(model.ui.active_panel, ActivePanel::Playlist)
-                && model.ui.selected < model.playlist.len()
-            {
-                model.ui.confirm_delete = Some(model.ui.selected);
+            // Only the playlist supports deletion, and only when a track (not a
+            // folder) is selected. Opens the confirmation popup; nothing is deleted yet.
+            if matches!(model.ui.active_panel, ActivePanel::Playlist) {
+                model.ui.confirm_delete = model.selected_track();
             }
         }
 
@@ -356,10 +367,6 @@ pub fn update<T: AudioBackend>(
                             // Reload the library from disk so indices stay valid.
                             let playlist = read_tracks(&model.config);
                             model.set_tracks(playlist);
-                            model.ui.selected = model
-                                .ui
-                                .selected
-                                .min(model.playlist.len().saturating_sub(1));
                         }
                         Err(e) => model.add_log(&format!("Delete failed: {e}")),
                     }
@@ -475,7 +482,12 @@ pub fn update<T: AudioBackend>(
 
             match result {
                 Ok(track) => {
+                    // Re-scan so the new file lands at its sorted position.
+                    let playlist = read_tracks(&model.config);
+                    model.set_tracks(playlist);
                     let idx = model.playlist.push(track.clone());
+                    model.rebuild_rows();
+                    model.reveal_track(idx);
 
                     model.current_index = Some(idx);
                     model.ui.active_panel = ActivePanel::Playlist;
@@ -520,9 +532,9 @@ pub fn update<T: AudioBackend>(
 
         Message::FileChanged(e) => {
             model.add_log(&e);
-
-            let playlist = read_tracks(&model.config);
-            model.set_tracks(playlist);
+            // Events arrive in bursts (e.g. copying an album); the next Tick
+            // re-scans once for all of them.
+            model.library_dirty = true;
         }
 
         Message::ToggleSettings => {
@@ -686,12 +698,7 @@ pub fn update<T: AudioBackend>(
             }
             let playlist = read_tracks(&model.config);
             model.set_tracks(playlist);
-
-            // Selection may now be out of range; clamp it.
-            model.ui.selected = model
-                .ui
-                .selected
-                .min(model.playlist.len().saturating_sub(1));
+            model.expand_scan_dirs();
 
             model.ui.show_settings = false;
             model.ui.active_panel = ActivePanel::Playlist;
@@ -701,6 +708,12 @@ pub fn update<T: AudioBackend>(
             // Advance the UI animation clock (~25 fps given the 40ms poll). This
             // is what makes the download skeleton shimmer move.
             model.ui.anim_tick = model.ui.anim_tick.wrapping_add(1);
+
+            if model.library_dirty {
+                model.library_dirty = false;
+                let playlist = read_tracks(&model.config);
+                model.set_tracks(playlist);
+            }
 
             if model.playback.status == PlaybackStatus::Playing {
                 let pos = player.get_position();
@@ -821,28 +834,5 @@ fn adjust_log_scroll(model: &mut Model) {
 }
 
 pub fn read_tracks(config: &Config) -> Vec<Track> {
-    use crate::playlist::is_audio_file;
-
-    let mut tracks = Vec::new();
-
-    // Scan every configured directory; skip ones that can't be read.
-    for dir in config.resolved_dirs() {
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read_dir.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if is_audio_file(&path) && !tracks.iter().any(|t: &Track| t.path == path) {
-                tracks.push(crate::playlist::Track::new(path));
-            }
-        }
-    }
-
-    tracks.sort_by(|a, b| {
-        a.display_name()
-            .to_lowercase()
-            .cmp(&b.display_name().to_lowercase())
-    });
-
-    tracks
+    library::scan(&config.resolved_dirs())
 }
